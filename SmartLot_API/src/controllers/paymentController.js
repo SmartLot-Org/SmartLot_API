@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { createEnterprisePreference } from '../services/enterprisePaymentService.js';
+import { cancelarOrdenesEmpresariales, createEnterprisePreference } from '../services/enterprisePaymentService.js';
 import { verifySignature } from '../services/mpService.js';
 import { prepararPagoReserva, procesarNotificacion } from '../services/pagoService.js';
 import { executeManualRefund } from '../services/manualRefundService.js';
@@ -32,6 +32,12 @@ router.post('/preference', requireRole(1, 2, 4), async (req, res) => {
   // El importe de la reserva sale de la base; el cliente no envía montos.
   const { reutilizada, respuesta } = await prepararPagoReserva(req.usuario, Number(idReserva), backUrls);
   res.status(reutilizada ? 200 : 201).json(respuesta);
+});
+
+// Acción: libera los consumos de órdenes empresariales que nunca se pagaron. El alcance
+// (empresa o sede) lo resuelve el servicio con authorizeWrite; los empleados no pueden cancelar.
+router.post('/ordenes-empresariales/cancelar', requireRole(1, 4), async (req, res) => {
+  res.json(await cancelarOrdenesEmpresariales(req.usuario, req.body));
 });
 
 router.get('/webhook-events', requireRole(4), async (req, res) => {

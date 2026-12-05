@@ -109,6 +109,7 @@ test.before(async () => {
   `);
   await db.exec(await readFile(new URL('../migrations/20261022123341_seg03_enterprise_payment_orders.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../migrations/20261022130158_seg03_enterprise_payment_attempts.sql', import.meta.url), 'utf8'));
+  await db.exec(await readFile(new URL('../migrations/20261205100000_seg03_enterprise_order_cancellation.sql', import.meta.url), 'utf8'));
 });
 test.beforeEach(async () => {
   paymentResponseGate = null;

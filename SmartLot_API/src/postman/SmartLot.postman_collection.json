@@ -3386,10 +3386,44 @@
                                 "preference"
                             ]
                         },
-                        "description": "Roles 1, 2, 4. Éxito: 200/201. Ver docs/plans-franC/api.md.",
+                        "description": "Roles 1, 2, 4. Éxito: 201. Ver docs/plans-franC/api.md.",
                         "body": {
                             "mode": "raw",
                             "raw": "{\n  \"idReserva\": 1\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    },
+                    "response": []
+                },
+                {
+                    "name": "POST /payments/ordenes-empresariales/cancelar",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{url}}/payments/ordenes-empresariales/cancelar",
+                            "host": [
+                                "{{url}}"
+                            ],
+                            "path": [
+                                "payments",
+                                "ordenes-empresariales",
+                                "cancelar"
+                            ]
+                        },
+                        "description": "Roles 1, 4. Éxito: 200. Ver docs/plans-franC/api.md.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{}",
                             "options": {
                                 "raw": {
                                     "language": "json"
