@@ -4,6 +4,7 @@ import * as mp from './mpService.js';
 import { providerPaymentMatchesLocal } from './providerPaymentCorrelationService.js';
 import { readProviderRefundState } from './paymentRefundState.js';
 import { decideEnterpriseObservation } from './enterprisePaymentObservation.js';
+import { resumenPagoProveedor } from './pagoResumen.js';
 import { throwError } from '../helpers/httpError.js';
 import { CONFLICT } from '../helpers/httpStatus.js';
 
@@ -109,6 +110,8 @@ export async function syncEnterprisePayment(payment, db = pool) {
     id_orden_externa: order.reference, mp_preference_id: order.preference_id
   }, paymentId);
   if (!correlated) return true;
+  // Las fotos guardadas son resúmenes: los datos del pagador no se persisten.
+  const resumen = resumenPagoProveedor(payment);
 
   const priorAttempt = (await db.query('SELECT * FROM enterprise_payment_attempts WHERE payment_id=$1', [paymentId])).rows[0];
   if (priorAttempt && priorAttempt.reference !== order.reference) throwError('El intento pertenece a otra orden.', CONFLICT);
@@ -155,7 +158,7 @@ export async function syncEnterprisePayment(payment, db = pool) {
       eligible_snapshot=COALESCE(enterprise_payment_attempts.eligible_snapshot,EXCLUDED.eligible_snapshot),
       reversal_snapshot=COALESCE(enterprise_payment_attempts.reversal_snapshot,EXCLUDED.reversal_snapshot), verified_at=NOW()
     WHERE enterprise_payment_attempts.reference=EXCLUDED.reference RETURNING payment_id`,
-  [paymentId, order.reference, JSON.stringify(payment), eligible ? JSON.stringify(payment) : null, reversed ? JSON.stringify(payment) : null]);
+  [paymentId, order.reference, JSON.stringify(resumen), eligible ? JSON.stringify(resumen) : null, reversed ? JSON.stringify(resumen) : null]);
   if (recorded.rows.length !== 1) throwError('El intento cambio de orden durante la verificacion.', CONFLICT);
 
   if (order.accepted_payment_id && paymentId !== order.accepted_payment_id) {
@@ -170,13 +173,13 @@ export async function syncEnterprisePayment(payment, db = pool) {
   await db.query(`UPDATE enterprise_payment_orders SET settled=$1,review_reason=$2,
     provider_snapshot=$3::jsonb,verified_at=NOW(),payment_id=$4,accepted_payment_id=$4,
     reversal_snapshot=COALESCE(reversal_snapshot,$6::jsonb) WHERE reference=$5`,
-  [settled, reason, JSON.stringify(payment), paymentId, order.reference, reversed ? JSON.stringify(payment) : null]);
+  [settled, reason, JSON.stringify(resumen), paymentId, order.reference, reversed ? JSON.stringify(resumen) : null]);
   const status = reversed ? payment.status === 'charged_back' ? 'charged_back' :
     refunds.classification === 'total' ? 'refunded' : 'partially_refunded' : payment.status;
   const updated = await db.query(`UPDATE pagos SET mp_payment_id=$1,mp_payment_status=$2,
     mp_payment_type=$3,fecha_actualizacion=NOW(),metadata=metadata || jsonb_build_object('_mp_payment_summary',$4::jsonb)
     WHERE id_orden_externa=$5 AND mp_preference_id=$6 RETURNING id`,
-  [paymentId, status, payment.payment_type_id || null, JSON.stringify(payment), order.reference, order.preference_id]);
+  [paymentId, status, payment.payment_type_id || null, JSON.stringify(resumen), order.reference, order.preference_id]);
   if (updated.rows.length !== 1) throwError('La fila local de la orden es inexistente o ambigua.', CONFLICT);
   return true;
 }

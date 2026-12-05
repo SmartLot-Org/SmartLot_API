@@ -12,6 +12,10 @@ const withoutQrToken = (row) => {
 
 const withoutQrTokens = (rows) => rows.map(withoutQrToken);
 
+// Solo una reserva del empleado con importe positivo espera un pago. Con importe 0, la
+// preferencia de Mercado Pago sería de $0 (rechazada) y la reserva quedaría retenida sin salida.
+const requierePagoReserva = (responsable, importe) => responsable === 'empleado' && Number(importe) > 0;
+
 export default class ReservaRepository {
     constructor() {
         console.log('Estoy en: ReservaRepository.constructor()');
@@ -72,8 +76,9 @@ export default class ReservaRepository {
         await this.expirePendingAsync(client);
         const { user, vehicle, trato, tipoCupo, responsable, tarifa, minutos, importe, politicaReservas } =
             await this._quoteWithClientAsync(entity, client, { lockUser: insert, enforceLimit: insert });
-        const snap={id_trato:trato.id,modalidad_pago_aplicada:trato.modalidad_pago,tipo_cupo:tipoCupo,responsable_pago:responsable,tarifa_hora_aplicada:tarifa,importe_estimado:importe,estado_reserva:responsable==='empresa'?'confirmada':'pendiente_pago',retencion_pago_hasta:responsable==='empresa'?null:new Date(Date.now()+600000)};
-        if (!insert) return {idTrato:trato.id,modalidadPago:trato.modalidad_pago,tipoCupo,responsablePago:responsable,tipoVehiculo:vehicle.tipo_vehiculo,tarifaHora:tarifa,minutos,importe,requierePago:responsable==='empleado',politicaReservas};
+        const requierePago = requierePagoReserva(responsable, importe);
+        const snap={id_trato:trato.id,modalidad_pago_aplicada:trato.modalidad_pago,tipo_cupo:tipoCupo,responsable_pago:responsable,tarifa_hora_aplicada:tarifa,importe_estimado:importe,estado_reserva:requierePago?'pendiente_pago':'confirmada',retencion_pago_hasta:requierePago?new Date(Date.now()+600000):null};
+        if (!insert) return {idTrato:trato.id,modalidadPago:trato.modalidad_pago,tipoCupo,responsablePago:responsable,tipoVehiculo:vehicle.tipo_vehiculo,tarifaHora:tarifa,minutos,importe,requierePago,politicaReservas};
         return withoutQrToken((await client.query(
             `INSERT INTO reservas
                 (id_usuario,id_garage,id_vehiculo,fecha_entrada,fecha_salida,entro,salio,dia,
@@ -180,9 +185,9 @@ export default class ReservaRepository {
             if (cambia && (await client.query('SELECT 1 FROM pagos WHERE id_reserva=$1 LIMIT 1', [current.id])).rowCount) {
                 throw repricing();
             }
-            return snap.responsable_pago === 'empresa'
-                ? { ...snap, estado_reserva: 'confirmada', retencion_pago_hasta: null }
-                : { ...snap, estado_reserva: 'pendiente_pago', retencion_pago_hasta: current.retencion_pago_hasta };
+            return requierePagoReserva(snap.responsable_pago, snap.importe_estimado)
+                ? { ...snap, estado_reserva: 'pendiente_pago', retencion_pago_hasta: current.retencion_pago_hasta }
+                : { ...snap, estado_reserva: 'confirmada', retencion_pago_hasta: null };
         }
         if (cambia && (current.responsable_pago === 'empleado' || snap.responsable_pago === 'empleado')) {
             throw repricing();

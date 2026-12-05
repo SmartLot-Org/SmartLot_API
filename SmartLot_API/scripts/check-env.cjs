@@ -17,13 +17,14 @@ const REQUIRED_VARS = [
     'BCRYPT_ROUNDS',
     'EMAIL_USER',
     'EMAIL_PASS',
+    // Sin estas, las reservas pagas no se confirman: el webhook no llega o no se puede verificar.
+    'MP_ACCESS_TOKEN',
+    'MP_WEBHOOK_SECRET',
+    'BACKEND_URL',
 ];
 
 const RECOMMENDED_VARS = [
     'GOOGLE_MAPS_BACKEND_KEY',
-    'MP_ACCESS_TOKEN',
-    'MP_WEBHOOK_SECRET',
-    'BACKEND_URL',
     'NODE_ENV',
 ];
 
@@ -65,7 +66,22 @@ function run() {
         }
     }
 
+    // Mercado Pago: el modo sandbox debe coincidir con el tipo de credencial. Un token TEST-
+    // con sandbox apagado, o uno productivo con sandbox encendido, fallan recién al pagar.
+    const mpToken = process.env.MP_ACCESS_TOKEN || '';
+    const mpSandbox = process.env.MP_SANDBOX === 'true' || process.env.MP_SANDBOX === '1';
+    if (mpToken.startsWith('TEST-') && !mpSandbox) {
+        errors.push('MP_ACCESS_TOKEN es de prueba (TEST-) pero MP_SANDBOX no es true: el modo y la credencial no coinciden.');
+    }
+    if (mpToken.startsWith('APP_USR-') && mpSandbox) {
+        warnings.push('MP_SANDBOX=true con un token APP_USR-: solo es correcto si es la credencial de un usuario de prueba.');
+    }
+
     const isProduction = process.env.NODE_ENV === 'production';
+    // Sin una URL pública el proveedor no puede enviar el webhook y las reservas quedan sin confirmar.
+    if (isProduction && /localhost|127\.0\.0\.1|0\.0\.0\.0/.test(process.env.BACKEND_URL || '')) {
+        errors.push('BACKEND_URL apunta a localhost en producción: Mercado Pago no puede enviar el webhook.');
+    }
     if (isProduction) {
         for (const varName of FORBIDDEN_IN_PROD) {
             if (process.env[varName]) {

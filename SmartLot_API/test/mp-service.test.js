@@ -100,7 +100,9 @@ test('createPreference incluye auto_return solo si MP_AUTO_RETURN esta configura
   else process.env.FRONTEND_URL = originalFrontend;
 });
 
-test('createPreference admite campos alternativos (monto) y back_urls custom', async () => {
+test('createPreference admite campos alternativos (monto) y back_urls del mismo origen', async () => {
+  const originalFrontend = process.env.FRONTEND_URL;
+  process.env.FRONTEND_URL = 'https://front.example';
   await createPreference(
     [{ descripcion: 'Pase mensual', monto: '900.50', quantity: '1' }],
     'ORD-1',
@@ -109,6 +111,39 @@ test('createPreference admite campos alternativos (monto) y back_urls custom', a
   const body = calls.preference[0];
   assert.deepEqual(body.items, [{ id: 'item', title: 'Pase mensual', description: '', quantity: 1, unit_price: 900.5, currency_id: 'ARS' }]);
   assert.equal(body.back_urls.success, 'https://front.example/ok');
+  if (originalFrontend === undefined) delete process.env.FRONTEND_URL;
+  else process.env.FRONTEND_URL = originalFrontend;
+});
+
+test('createPreference descarta back_urls de otro origen, inválidas o con esquema no http', async () => {
+  const originalFrontend = process.env.FRONTEND_URL;
+  process.env.FRONTEND_URL = 'https://front.example';
+  await createPreference([{ title: 'x', unit_price: 1 }], 'ORD-2', {
+    success: 'https://evil.example/ok',
+    failure: 'no es una url',
+    pending: 'javascript:alert(1)',
+  });
+  const body = calls.preference[0];
+  assert.equal(body.back_urls.success, 'https://front.example/payment/success');
+  assert.equal(body.back_urls.failure, 'https://front.example/payment/failure');
+  assert.equal(body.back_urls.pending, 'https://front.example/payment/pending');
+  if (originalFrontend === undefined) delete process.env.FRONTEND_URL;
+  else process.env.FRONTEND_URL = originalFrontend;
+});
+
+test('createPreference aplica vencimiento y excluye medios offline solo cuando se piden', async () => {
+  const vence = new Date('2026-12-05T15:10:00.000Z');
+  await createPreference([{ title: 'x', unit_price: 100 }], 'ORD-3', {}, {}, { expiraEn: vence, excluirMediosOffline: true });
+  const body = calls.preference.at(-1);
+  assert.equal(body.expires, true);
+  assert.equal(body.expiration_date_to, '2026-12-05T15:10:00.000Z');
+  assert.deepEqual(body.payment_methods, { excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }] });
+
+  await createPreference([{ title: 'x', unit_price: 100 }], 'ORD-4');
+  const plain = calls.preference.at(-1);
+  assert.equal(Object.hasOwn(plain, 'expires'), false);
+  assert.equal(Object.hasOwn(plain, 'expiration_date_to'), false);
+  assert.equal(Object.hasOwn(plain, 'payment_methods'), false);
 });
 
 test('getPayment delega el id al cliente Payment', async () => {

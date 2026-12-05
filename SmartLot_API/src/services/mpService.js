@@ -31,7 +31,30 @@ const cleanUrl = (url) => {
   return String(url).trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
 };
 
-export const createPreference = async (items, orderId, backUrls = {}, metadata = {}) => {
+// Solo se acepta una URL de retorno del mismo origen que el frontend configurado. Una URL libre
+// permitiría mandar al usuario, recién después de pagar, a un sitio ajeno.
+const backUrlsDeMismoOrigen = (backUrls, frontendBase, defaults) => {
+  let origen;
+  try {
+    origen = new URL(frontendBase).origin;
+  } catch {
+    return defaults;
+  }
+  const seguras = { ...defaults };
+  for (const clave of Object.keys(defaults)) {
+    const valor = backUrls?.[clave];
+    if (typeof valor !== 'string') continue;
+    try {
+      const url = new URL(valor);
+      if (url.origin === origen) seguras[clave] = url.href;
+    } catch {
+      // URL inválida: se conserva la de por defecto.
+    }
+  }
+  return seguras;
+};
+
+export const createPreference = async (items, orderId, backUrls = {}, metadata = {}, opciones = {}) => {
   const preference = new Preference(client);
 
   const frontendBase = cleanUrl(process.env.FRONTEND_URL) || 'http://localhost:5173';
@@ -51,9 +74,18 @@ export const createPreference = async (items, orderId, backUrls = {}, metadata =
       currency_id: item.currency_id || 'ARS'
     })),
     external_reference: String(orderId),
-    back_urls: { ...defaultBackUrls, ...backUrls }
+    back_urls: backUrlsDeMismoOrigen(backUrls, frontendBase, defaultBackUrls)
   };
   if (Object.keys(metadata).length) body.metadata = metadata;
+  // El checkout vence con la retención: después no puede cobrarse una reserva ya liberada.
+  if (opciones.expiraEn) {
+    body.expires = true;
+    body.expiration_date_to = new Date(opciones.expiraEn).toISOString();
+  }
+  // Los pagos en efectivo se acreditan días después, fuera de cualquier retención de 10 minutos.
+  if (opciones.excluirMediosOffline) {
+    body.payment_methods = { excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }] };
+  }
 
   const backendClean = cleanUrl(process.env.BACKEND_URL);
   if (!isLocalhost(backendClean)) {
@@ -73,10 +105,6 @@ export const createPreference = async (items, orderId, backUrls = {}, metadata =
     }
   }
 
-  if (process.env.MP_SANDBOX === 'true' || process.env.NODE_ENV === 'development') {
-    console.log('[MP] createPreference body:', JSON.stringify({ ...body, items: body.items?.length + ' items' }, null, 2));
-  }
-
   try {
     const response = await preference.create({ body });
     return response;
@@ -87,9 +115,6 @@ export const createPreference = async (items, orderId, backUrls = {}, metadata =
       console.warn('[MP] auto_return rechazado por MP (probable localhost/http sin HTTPS o cuenta sin Checkout Pro). Reintentando sin auto_return -> usará botón "Volver al sitio".');
       console.warn('[MP] Para auto_return real necesitas FRONTEND_URL https público (ngrok) y Checkout Pro habilitado.');
       delete body.auto_return;
-      if (process.env.MP_SANDBOX === 'true' || process.env.NODE_ENV === 'development') {
-        console.log('[MP] reintentando createPreference sin auto_return, body:', JSON.stringify({ ...body, items: body.items?.length + ' items' }, null, 2));
-      }
       try {
         return await preference.create({ body });
       } catch (retryErr) {
@@ -97,6 +122,16 @@ export const createPreference = async (items, orderId, backUrls = {}, metadata =
       }
     }
     // No es error de auto_return
+    throw upstreamError(err);
+  }
+};
+
+// Recupera una preferencia ya creada para reanudar el checkout sin crear otra.
+export const getPreference = async (preferenceId) => {
+  const preference = new Preference(client);
+  try {
+    return await preference.get({ preferenceId });
+  } catch (err) {
     throw upstreamError(err);
   }
 };
