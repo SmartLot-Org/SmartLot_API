@@ -38,7 +38,7 @@ Se resuelven y bloquean los consumos seleccionados en orden de ID mediante SQL, 
 
 `enterprise_payment_orders` conserva referencia, empresa, restricción de sede, importe esperado, moneda, preferencia, pago del proveedor y evidencia de verificación. `enterprise_payment_consumptions` conserva el conjunto exacto y el importe individual. Los triggers impiden modificar expectativa, preferencia ya asignada y asociaciones. RLS y revocaciones impiden acceder desde roles del navegador.
 
-La orden, asociaciones y fila local de `pagos` se confirman antes de contactar al proveedor. Una PK por consumo impide obligaciones superpuestas, aun ante otra implementación que no respete el bloqueo. Una solicitud concurrente o repetida con consumos pendientes recibe 409. No se crea una segunda preferencia para reintentar un timeout. Los consumos ya saldados de una selección desactualizada se excluyen; si no queda importe, se devuelve 409.
+La orden, asociaciones y fila local de `pagos` se confirman antes de contactar al proveedor. Un índice único parcial impide dos asociaciones activas por consumo, aun ante otra implementación que no respete el bloqueo; las asociaciones liberadas por una cancelación quedan como historial. Una solicitud concurrente o repetida con consumos pendientes recibe 409. No se crea una segunda preferencia para reintentar un timeout. Los consumos ya saldados de una selección desactualizada se excluyen; si no queda importe, se devuelve 409.
 
 La expectativa nunca se sobrescribe con el importe recibido del proveedor. Su metadata se conserva como evidencia separada y no reemplaza las asociaciones locales.
 
@@ -114,9 +114,45 @@ Frontend:
 
 ## Límites operativos
 
-No hay cancelación automática, vencimiento de claims ni reintento de creación de preferencia después de fallo/timeout. Se prioriza impedir dobles obligaciones: esas órdenes requieren conciliación administrativa antes de otra operación. Tampoco se reparan automáticamente históricos, reembolsos parciales o contracargos; no hay una herramienta nueva de regularización en este alcance. La vista de diagnóstico permanece restringida al backend/operador de base.
+No hay vencimiento automático de órdenes ni reintento de creación de preferencia después de fallo/timeout. La cancelación es manual y solo alcanza órdenes sin pago (sección «Cancelación de órdenes sin pago»). Las órdenes con pago registrado, aprobado o con incidencia siguen requiriendo conciliación administrativa antes de otra operación. Tampoco se reparan automáticamente históricos, reembolsos parciales o contracargos; no hay una herramienta nueva de regularización en este alcance. La vista de diagnóstico permanece restringida al backend/operador de base.
 
 No se probó Mercado Pago real ni un PostgreSQL de múltiples conexiones. El estado local se actualiza al recibir webhooks o consultas autorizadas al proveedor, no mediante un polling nuevo en servidor. La migración y el despliegue siguen pendientes fuera del entorno aislado.
+
+## Cancelación de órdenes sin pago
+
+Una orden que nunca se pagó (por ejemplo, un timeout del proveedor después de crear la orden y sus asociaciones) bloqueaba para siempre sus consumos. Ahora un administrador puede cancelarla:
+
+`POST /api/payments/ordenes-empresariales/cancelar`, con roles 1 y 4 y cuerpo `{ "consumosIds": [123, 124] }`. Devuelve `{ "canceladas": [{ "orderId", "amount", "consumosIds" }] }`.
+
+Alcance: el servicio usa `authorizeWrite` y repite el filtro en el `UPDATE` con `writeTenantFilter`. Un administrador de empresa cancela órdenes de su empresa; uno de sede, solo órdenes de su sede (una orden sin sede no es suya); el superadmin, cualquiera. Empleado, garagista y dueño reciben 403. Una orden fuera de alcance responde como inexistente (409), sin revelar cuál es.
+
+Reglas:
+
+- Se cancela la orden completa. Si se piden algunos consumos de una orden, se liberan todos los suyos y la respuesta los lista.
+- Solo se cancela una orden sin pago: `settled=false`, sin `accepted_payment_id` ni `payment_id`, sin intento aprobado (`provider_snapshot.status`, `eligible_snapshot` o `reversal_snapshot`) y sin `reconciliation_issue`. Si una orden de la selección no cumple, se rechaza toda la operación con 409 y no cambia ninguna orden. Un pago pendiente, en proceso o rechazado no lo impide.
+- La orden queda con `cancelled_at` y `cancelled_by`. Sus asociaciones quedan con `released_at`: dejan de contar en la cuenta corriente y no bloquean un nuevo cobro. La fila local de `pagos` sin pago correlacionado pasa a `mp_payment_status='cancelled'`.
+- Nada se borra. La PK de asociaciones pasa a `(reference, consumption_id)` y el índice parcial `enterprise_payment_consumptions_una_activa` garantiza una sola asociación activa por consumo. Los triggers impiden liquidar o aceptar un pago en una orden cancelada, cambiar su cancelación o reactivar una asociación liberada.
+- No se cancela la preferencia en Mercado Pago: no hay una operación verificada para hacerlo. Si el cliente paga igual por el checkout anterior, `registrarPagoTardio` guarda el intento y marca `reconciliation_issue='approved_after_cancellation'`. Si MP sigue informando el pago aprobado y sin devoluciones, se reembolsa con la clave `smartlot-reembolso-orden-cancelada:<paymentId>`, que hace seguro reintentar el webhook; el reembolso queda en `enterprise_payment_attempts.refund_snapshot`. Nunca liquida la orden. Si el estado de devoluciones no es confiable, no reembolsa a ciegas y queda para revisión con el reembolso manual de SEG-01.
+
+Migración: `migrations/20261205100000_seg03_enterprise_order_cancellation.sql`. Aplicarla una sola vez, después de `20261022130158` y antes de habilitar este backend, con el mismo procedimiento de staging:
+
+```sh
+psql "$STAGING_DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/20261205100000_seg03_enterprise_order_cancellation.sql
+```
+
+En esta tarea solo se ejecutó en PGlite en memoria. No se aplicó en producción ni en ninguna base de datos.
+
+Validación: `test/enterprise-order-cancellation.integration.test.js` (18 pruebas, SQL real en PGlite) cubre la cancelación y sus efectos en la cuenta corriente, la nueva orden tras liberar, los 409 para órdenes pagadas, con evidencia aprobada o con incidencia, el alcance por empresa, sede y superadmin, los roles, la concurrencia, el pago tardío con reembolso idempotente y los triggers. Suite completa del backend: 864 aprobadas, 0 fallidas, 9 omitidas (integración con Mercado Pago real, que no se ejecuta en `npm test`). `npm run check:syntax` y `npm run check:routes`: aprobados.
+
+Archivos de esta cancelación:
+
+- `src/services/enterprisePaymentService.js` (`cancelarOrdenesEmpresariales`, `registrarPagoTardio`, claims activas en `createEnterprisePreference`)
+- `src/controllers/paymentController.js` (ruta)
+- `src/repositories/cuentaCorrienteRepository.js` (solo asociaciones activas)
+- `migrations/20261205100000_seg03_enterprise_order_cancellation.sql` (nueva)
+- `test/enterprise-order-cancellation.integration.test.js` (nueva)
+- `test/enterprise-payment-sql.integration.test.js` (carga la migración nueva)
+- `docs/plans-franC/api.md` y `src/postman/SmartLot.postman_collection.json` (regenerados)
 
 ## Corrección de intentos múltiples de un checkout
 

@@ -23,7 +23,9 @@ const sqlPool = {
   query: async (sql, params = []) => {
     if (sql.includes('payment_access:sync_authorized')) writes.push({ sql, params: structuredClone(params) });
     return db.query(sql, params);
-  }
+  },
+  // PGlite es una sola conexión: la transacción de la verificación usa esa misma conexión.
+  connect: async () => ({ query: (sql, params = []) => sqlPool.query(sql, params), release() {} })
 };
 
 mock.module('../src/database/db.js', { defaultExport: sqlPool });

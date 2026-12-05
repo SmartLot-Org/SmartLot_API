@@ -112,8 +112,9 @@ PORT=3000
 GOOGLE_MAPS_BACKEND_KEY=...
 EMAIL_USER=contact@smartlot.ar
 EMAIL_PASS=...
-MP_ACCESS_TOKEN=APP_USR-...   # token sandbox (unico modo habilitado)
-MP_SANDBOX=true               # se deja en true aun en prod; usar false solo con credenciales prod reales
+MP_ACCESS_TOKEN=APP_USR-...   # credencial de prueba o de producción; debe coincidir con MP_SANDBOX
+MP_SANDBOX=true               # true solo con credencial de usuario de prueba; false con credencial de producción (check-env lo valida)
+BACKEND_URL=https://...       # URL pública https del backend: sin ella el webhook no llega y las reservas no se confirman
 MP_AUTO_RETURN=approved
 MP_WEBHOOK_SECRET=...         # clave de firma del dashboard MP, obligatoria en todos los entornos
 ```

@@ -4,8 +4,11 @@ import * as mp from './mpService.js';
 import { providerPaymentMatchesLocal } from './providerPaymentCorrelationService.js';
 import { readProviderRefundState } from './paymentRefundState.js';
 import { decideEnterpriseObservation } from './enterprisePaymentObservation.js';
+import { resumenPagoProveedor } from './pagoResumen.js';
 import { throwError } from '../helpers/httpError.js';
-import { CONFLICT } from '../helpers/httpStatus.js';
+import { BAD_GATEWAY, CONFLICT } from '../helpers/httpStatus.js';
+import { authorizeWrite } from '../helpers/writeAuthorization.js';
+import { writeTenantFilter } from '../helpers/writeTenantFilter.js';
 
 export function cents(value) {
   const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(value));
@@ -44,7 +47,7 @@ export async function createEnterprisePreference(user, body = {}) {
       `SELECT ec.consumption_id, eo.settled, p.mp_payment_status
        FROM enterprise_payment_consumptions ec JOIN enterprise_payment_orders eo USING(reference)
        LEFT JOIN pagos p ON p.id_orden_externa=eo.reference AND p.mp_preference_id=eo.preference_id AND p.mp_payment_id=eo.accepted_payment_id
-       WHERE ec.consumption_id=ANY($1::bigint[])`, [ids])).rows;
+       WHERE ec.consumption_id=ANY($1::bigint[]) AND ec.released_at IS NULL`, [ids])).rows;
     const paid = new Set(claims.filter(c => c.settled && c.mp_payment_status === 'approved').map(c => String(c.consumption_id)));
     if (claims.some(c => !paid.has(String(c.consumption_id)))) throwError('Hay consumos con una orden vigente o pendiente de regularizacion.', CONFLICT);
     selected = rows.filter(r => !paid.has(String(r.id)) && cents(r.importe_generado) > 0n);
@@ -109,10 +112,14 @@ export async function syncEnterprisePayment(payment, db = pool) {
     id_orden_externa: order.reference, mp_preference_id: order.preference_id
   }, paymentId);
   if (!correlated) return true;
+  // Las fotos guardadas son resúmenes: los datos del pagador no se persisten.
+  const resumen = resumenPagoProveedor(payment);
 
   const priorAttempt = (await db.query('SELECT * FROM enterprise_payment_attempts WHERE payment_id=$1', [paymentId])).rows[0];
   if (priorAttempt && priorAttempt.reference !== order.reference) throwError('El intento pertenece a otra orden.', CONFLICT);
   const refunds = readProviderRefundState(payment);
+  // Una orden cancelada nunca se liquida: el pago que llegue por su checkout queda como evidencia.
+  if (order.cancelled_at) return registrarPagoTardio(db, { order, payment, paymentId, resumen, refunds });
   let amountMatches = false;
   try { amountMatches = cents(payment.transaction_amount) === cents(order.expected_amount); } catch { /* falla cerrado */ }
   const economicsMatch = amountMatches && payment.currency_id === order.currency;
@@ -155,7 +162,7 @@ export async function syncEnterprisePayment(payment, db = pool) {
       eligible_snapshot=COALESCE(enterprise_payment_attempts.eligible_snapshot,EXCLUDED.eligible_snapshot),
       reversal_snapshot=COALESCE(enterprise_payment_attempts.reversal_snapshot,EXCLUDED.reversal_snapshot), verified_at=NOW()
     WHERE enterprise_payment_attempts.reference=EXCLUDED.reference RETURNING payment_id`,
-  [paymentId, order.reference, JSON.stringify(payment), eligible ? JSON.stringify(payment) : null, reversed ? JSON.stringify(payment) : null]);
+  [paymentId, order.reference, JSON.stringify(resumen), eligible ? JSON.stringify(resumen) : null, reversed ? JSON.stringify(resumen) : null]);
   if (recorded.rows.length !== 1) throwError('El intento cambio de orden durante la verificacion.', CONFLICT);
 
   if (order.accepted_payment_id && paymentId !== order.accepted_payment_id) {
@@ -170,13 +177,107 @@ export async function syncEnterprisePayment(payment, db = pool) {
   await db.query(`UPDATE enterprise_payment_orders SET settled=$1,review_reason=$2,
     provider_snapshot=$3::jsonb,verified_at=NOW(),payment_id=$4,accepted_payment_id=$4,
     reversal_snapshot=COALESCE(reversal_snapshot,$6::jsonb) WHERE reference=$5`,
-  [settled, reason, JSON.stringify(payment), paymentId, order.reference, reversed ? JSON.stringify(payment) : null]);
+  [settled, reason, JSON.stringify(resumen), paymentId, order.reference, reversed ? JSON.stringify(resumen) : null]);
   const status = reversed ? payment.status === 'charged_back' ? 'charged_back' :
     refunds.classification === 'total' ? 'refunded' : 'partially_refunded' : payment.status;
   const updated = await db.query(`UPDATE pagos SET mp_payment_id=$1,mp_payment_status=$2,
     mp_payment_type=$3,fecha_actualizacion=NOW(),metadata=metadata || jsonb_build_object('_mp_payment_summary',$4::jsonb)
     WHERE id_orden_externa=$5 AND mp_preference_id=$6 RETURNING id`,
-  [paymentId, status, payment.payment_type_id || null, JSON.stringify(payment), order.reference, order.preference_id]);
+  [paymentId, status, payment.payment_type_id || null, JSON.stringify(resumen), order.reference, order.preference_id]);
   if (updated.rows.length !== 1) throwError('La fila local de la orden es inexistente o ambigua.', CONFLICT);
   return true;
+}
+
+// Pago tardío de una orden cancelada: queda como evidencia y, si MP lo sigue informando
+// aprobado y sin devoluciones, se reembolsa. Nunca liquida la orden ni toca sus asociaciones,
+// que ya fueron liberadas.
+async function registrarPagoTardio(db, { order, payment, paymentId, resumen, refunds }) {
+  const recorded = await db.query(`INSERT INTO enterprise_payment_attempts(payment_id,reference,provider_snapshot)
+    VALUES($1,$2,$3::jsonb)
+    ON CONFLICT(payment_id) DO UPDATE SET provider_snapshot=EXCLUDED.provider_snapshot, verified_at=NOW()
+    WHERE enterprise_payment_attempts.reference=EXCLUDED.reference RETURNING payment_id`,
+  [paymentId, order.reference, JSON.stringify(resumen)]);
+  if (recorded.rows.length !== 1) throwError('El intento cambio de orden durante la verificacion.', CONFLICT);
+  if (payment.status !== 'approved') return true;
+  await db.query(`UPDATE enterprise_payment_orders SET reconciliation_issue=COALESCE(reconciliation_issue,'approved_after_cancellation')
+    WHERE reference=$1`, [order.reference]);
+  // Sin un estado de devoluciones confiable no se reembolsa a ciegas: queda para revisión manual.
+  if (!refunds.known || !refunds.valid || refunds.classification !== 'none') return true;
+  // La clave hace seguro reintentar el webhook: Mercado Pago devuelve el mismo reembolso.
+  const refund = await mp.refundPayment(paymentId, undefined, `smartlot-reembolso-orden-cancelada:${paymentId}`);
+  if (!refund?.id || String(refund.status || '').toLowerCase() !== 'approved') {
+    throwError('Mercado Pago no confirmó el reembolso de la orden cancelada.', BAD_GATEWAY, 'refund_not_confirmed');
+  }
+  await db.query(`UPDATE enterprise_payment_attempts SET refund_snapshot=COALESCE(refund_snapshot,$2::jsonb)
+    WHERE payment_id=$1`, [paymentId, JSON.stringify({ id: String(refund.id), status: refund.status, amount: refund.amount ?? null })]);
+  return true;
+}
+
+// Cancela órdenes que nunca se pagaron para liberar sus consumos. Se cancela la orden completa,
+// con todos sus consumos. El alcance sale de authorizeWrite y se repite en el UPDATE; una orden
+// fuera de alcance se responde igual que una inexistente, sin revelar cuál es.
+const ALCANCE_ORDEN = { company: 'eo.id_empresa', site: 'eo.id_sede' };
+
+export async function cancelarOrdenesEmpresariales(usuario, body = {}) {
+  const scope = authorizeWrite(usuario);
+  if (!Array.isArray(body.consumosIds) || !body.consumosIds.length || body.consumosIds.length > 1000 ||
+      body.consumosIds.some(id => !validId(id))) throwError('Seleccione consumos validos (maximo 1000).', 400);
+  const ids = [...new Set(body.consumosIds.map(String))];
+  const lectura = writeTenantFilter(scope, 2, ALCANCE_ORDEN);
+  const escritura = writeTenantFilter(scope, 3, ALCANCE_ORDEN);
+  const client = await pool.connect();
+  let canceladas;
+  try {
+    await client.query('BEGIN');
+    const rows = (await client.query(
+      `SELECT eo.reference, eo.expected_amount, eo.settled, eo.accepted_payment_id, eo.payment_id,
+              eo.reconciliation_issue, ec.consumption_id,
+              EXISTS (SELECT 1 FROM enterprise_payment_attempts a WHERE a.reference=eo.reference AND (
+                a.eligible_snapshot IS NOT NULL OR a.reversal_snapshot IS NOT NULL
+                OR a.provider_snapshot->>'status'='approved')) AS evidencia_aprobada
+       FROM enterprise_payment_consumptions ec
+       JOIN enterprise_payment_orders eo ON eo.reference=ec.reference
+       WHERE ec.consumption_id=ANY($1::bigint[]) AND ec.released_at IS NULL AND eo.cancelled_at IS NULL
+         ${lectura.sql}
+       ORDER BY eo.reference, ec.consumption_id
+       FOR UPDATE OF eo`,
+      [ids, ...lectura.params])).rows;
+    if (!rows.length) throwError('No hay una orden pendiente para cancelar con esos consumos.', CONFLICT);
+    // Las filas de una misma orden repiten sus campos; el mapa conserva una por referencia.
+    const ordenes = new Map(rows.map(row => [row.reference, row]));
+    // Un pago registrado, aprobado o con incidencia exige regularización: no se cancela a ciegas,
+    // y la operación completa se rechaza antes de tocar ninguna orden.
+    if ([...ordenes.values()].some(o => o.settled || o.accepted_payment_id || o.payment_id ||
+        o.reconciliation_issue || o.evidencia_aprobada)) {
+      throwError('La orden tiene un pago registrado o pendiente de regularizacion y no se puede cancelar.', CONFLICT);
+    }
+    const referencias = [...ordenes.keys()];
+    const cancelada = (await client.query(
+      `UPDATE enterprise_payment_orders AS eo SET cancelled_at=NOW(), cancelled_by=$2
+       WHERE eo.reference=ANY($1::text[]) AND eo.cancelled_at IS NULL AND NOT eo.settled
+         AND eo.accepted_payment_id IS NULL AND eo.payment_id IS NULL
+         ${escritura.sql}
+       RETURNING eo.reference`,
+      [referencias, scope.actorId, ...escritura.params])).rows;
+    if (cancelada.length !== referencias.length) throwError('La orden cambio durante la cancelacion.', CONFLICT);
+    // La asociación queda como historial y deja de contar para la cuenta corriente y para nuevos cobros.
+    // Se libera la orden entera: la respuesta lista todos sus consumos, no solo los pedidos.
+    const liberados = (await client.query(`UPDATE enterprise_payment_consumptions SET released_at=NOW()
+      WHERE reference=ANY($1::text[]) AND released_at IS NULL
+      RETURNING reference, consumption_id`, [referencias])).rows;
+    // La fila local sin pago correlacionado se marca para que el listado no la muestre como vigente.
+    await client.query(`UPDATE pagos SET mp_payment_status='cancelled', fecha_actualizacion=NOW()
+      WHERE id_orden_externa=ANY($1::text[]) AND mp_payment_id IS NULL`, [referencias]);
+    await client.query('COMMIT');
+    canceladas = referencias.map(reference => ({
+      orderId: reference,
+      amount: Number(ordenes.get(reference).expected_amount),
+      consumosIds: liberados.filter(l => l.reference === reference)
+        .map(l => String(l.consumption_id)).sort((a, b) => Number(a) - Number(b))
+    }));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+  return { canceladas };
 }
