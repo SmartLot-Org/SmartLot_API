@@ -155,9 +155,7 @@ mock.module('../src/services/mpService.js', {
   }
 });
 
-mock.module('../src/database/db.js', {
-  defaultExport: {
-    query: async (sql, params = []) => {
+const dbQuery = async (sql, params = []) => {
       state.queries.push({ sql, params: clone(params) });
       if (sql.includes('FROM usuarios u') && sql.includes('INNER JOIN roles')) {
         const user = users.get(Number(params[0]));
@@ -203,8 +201,10 @@ mock.module('../src/database/db.js', {
       if (sql.includes('SELECT id, metadata, mp_payment_id')) return { rows: [], rowCount: 0 };
       if (sql.includes('ON CONFLICT (mp_payment_id)')) return { rows: [{ id: 'webhook-payment' }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
-    }
-  }
+};
+
+mock.module('../src/database/db.js', {
+  defaultExport: { query: dbQuery, connect: async () => ({ query: dbQuery, release() {} }) }
 });
 
 const { default: authMiddleware } = await import('../src/middlewares/authMiddleware.js');

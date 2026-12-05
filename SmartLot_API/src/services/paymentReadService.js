@@ -1,4 +1,6 @@
 import { getEnterpriseOrderForLocal, syncEnterprisePayment } from './enterprisePaymentService.js';
+import { sincronizarPagoReserva } from './pagoService.js';
+import { estadoLocalPago, resumenPagoProveedor } from './pagoResumen.js';
 import pool from '../database/db.js';
 import { getPayment, searchPayments } from './mpService.js';
 import { providerPaymentMatchesLocal } from './providerPaymentCorrelationService.js';
@@ -316,50 +318,48 @@ async function authorizedPaymentByProviderId(user, paymentId) {
 
 async function updateAuthorizedLocalPayment(local, payment) {
   if (await syncEnterprisePayment(payment)) return;
-  const summary = {
-    id: String(payment.id),
-    status: payment.status ?? null,
-    status_detail: payment.status_detail ?? null,
-    payment_type_id: payment.payment_type_id ?? null,
-    transaction_amount: payment.transaction_amount ?? null,
-    currency_id: payment.currency_id ?? null,
-    date_approved: payment.date_approved ?? null,
-    external_reference: payment.external_reference ?? null,
-    preference_id: payment.preference_id ?? local.mp_preference_id ?? null
+  const escribirPago = async (db) => {
+    const result = await db.query(
+      `/* payment_access:sync_authorized */
+       UPDATE pagos
+          SET mp_payment_id = $1,
+              mp_payment_status = $2,
+              mp_payment_type = $3,
+              monto = COALESCE($4, monto),
+              moneda = COALESCE($5, moneda),
+              descripcion = COALESCE($6, descripcion),
+              fecha_aprobacion = COALESCE($7, fecha_aprobacion),
+              metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('_mp_payment_summary', $8::jsonb),
+              fecha_actualizacion = NOW()
+        WHERE id = $9
+          AND mp_payment_id IS NOT DISTINCT FROM $12
+          AND mp_preference_id IS NOT DISTINCT FROM $10
+          AND id_orden_externa IS NOT DISTINCT FROM $11
+        RETURNING id`,
+      [
+        String(payment.id),
+        estadoLocalPago(payment),
+        payment.payment_type_id ?? null,
+        payment.transaction_amount ?? null,
+        payment.currency_id ?? null,
+        payment.description ?? null,
+        payment.date_approved ? new Date(payment.date_approved) : null,
+        JSON.stringify(resumenPagoProveedor(payment)),
+        local.id,
+        local.mp_preference_id,
+        local.id_orden_externa,
+        local.mp_payment_id
+      ]
+    );
+    if (result.rowCount !== 1) throw httpError('El pago local cambio durante la verificacion.', 409, 'payment_sync_conflict');
+    return result.rows[0];
   };
-  const result = await pool.query(
-    `/* payment_access:sync_authorized */
-     UPDATE pagos
-        SET mp_payment_id = $1,
-            mp_payment_status = $2,
-            mp_payment_type = $3,
-            monto = COALESCE($4, monto),
-            moneda = COALESCE($5, moneda),
-            descripcion = COALESCE($6, descripcion),
-            fecha_aprobacion = COALESCE($7, fecha_aprobacion),
-            metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('_mp_payment_summary', $8::jsonb),
-            fecha_actualizacion = NOW()
-      WHERE id = $9
-        AND mp_payment_id IS NOT DISTINCT FROM $12
-        AND mp_preference_id IS NOT DISTINCT FROM $10
-        AND id_orden_externa IS NOT DISTINCT FROM $11
-      RETURNING id`,
-    [
-      String(payment.id),
-      payment.status ?? null,
-      payment.payment_type_id ?? null,
-      payment.transaction_amount ?? null,
-      payment.currency_id ?? null,
-      payment.description ?? null,
-      payment.date_approved ? new Date(payment.date_approved) : null,
-      JSON.stringify(summary),
-      local.id,
-      local.mp_preference_id,
-      local.id_orden_externa,
-      local.mp_payment_id
-    ]
-  );
-  if (result.rowCount !== 1) throw httpError('El pago local cambio durante la verificacion.', 409, 'payment_sync_conflict');
+  // Un pago de reserva se verifica con la misma regla que el webhook: puede confirmar la reserva
+  // o devolver el pago si ya no la respalda. El retorno del usuario no depende del webhook.
+  if (local.id_reserva) {
+    return sincronizarPagoReserva({ idReserva: Number(local.id_reserva), payment, escribirPago });
+  }
+  return escribirPago(pool);
 }
 
 async function synchronizeByReference(user, filters) {

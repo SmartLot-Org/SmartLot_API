@@ -1,8 +1,9 @@
 import { readProviderRefundState } from './paymentRefundState.js';
 
-// Un pago de reserva aprobado confirma la reserva (paymentController). La regla
-// inversa faltaba: después de un reembolso total o de un contracargo la reserva
-// seguía confirmada, con su QR vigente, y el empleado estacionaba sin haber pagado.
+// Un pago de reserva aprobado confirma la reserva (pagoService, vía
+// reservationPaymentDecision). La regla inversa faltaba: después de un reembolso
+// total o de un contracargo la reserva seguía confirmada, con su QR vigente, y el
+// empleado estacionaba sin haber pagado.
 
 // Reversión total confirmada por Mercado Pago. Un reembolso parcial es una
 // compensación que decide el superadmin y no anula la reserva.
